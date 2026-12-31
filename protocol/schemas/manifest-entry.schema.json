@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rusbt/protocol/schemas/manifest-entry.schema.json",
+  "title": "RUSBT ManifestEntry",
+  "type": "object",
+  "required": ["id", "rel_path", "is_dir", "size", "mtime_ns", "blake3"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[0-9]{1,19}$", "description": "stable transfer-relative id" },
+    "rel_path": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 255 },
+      "maxItems": 128,
+      "description": "path components; no separators, '..' or '.' allowed; validated again receiver-side"
+    },
+    "is_dir": { "type": "boolean" },
+    "size": { "type": "integer", "minimum": 0 },
+    "mtime_ns": { "type": "integer" },
+    "blake3": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "whole-file digest; empty for directories" }
+  }
+}

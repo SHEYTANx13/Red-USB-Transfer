@@ -1,0 +1,19 @@
+# Source files: LF in the repo, checked out native per-platform.
+* text=auto
+*.go text
+*.rs text
+*.ts text
+*.tsx text
+*.json text
+*.md text
+*.yml text
+*.yaml text
+*.sh text eol=lf
+*.ps1 text eol=crlf
+
+# Test certificates are part of the source (deliberately non-production).
+*.pem text
+
+# Binaries are never committed (CI artifacts only).
+*.exe binary
+*.zip binary

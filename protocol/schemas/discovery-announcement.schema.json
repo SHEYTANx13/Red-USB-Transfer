@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rusbt/protocol/schemas/discovery-announcement.schema.json",
+  "title": "RUSBT discovery announcement (untrusted hint)",
+  "type": "object",
+  "required": ["wire_version", "fingerprint", "device_name", "tcp_port", "nonce"],
+  "additionalProperties": false,
+  "properties": {
+    "wire_version": { "type": "integer", "const": 1 },
+    "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "device_name": { "type": "string", "maxLength": 64 },
+    "tcp_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "nonce": { "type": "integer" }
+  }
+}

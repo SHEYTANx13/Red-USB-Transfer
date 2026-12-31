@@ -1,0 +1,106 @@
+# Security scanning: CodeQL (Go + TypeScript), dependency review on PRs,
+# govulncheck and cargo-audit. Findings are triaged by severity and
+# reachability; nothing is suppressed without written justification
+# (brief §17.10).
+
+name: security
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"  # weekly, Monday 03:17 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      security-events: write  # required by CodeQL only
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, javascript-typescript]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        if: matrix.language == 'go'
+        with:
+          go-version: "1.27.5"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: matrix.language == 'javascript-typescript'
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies (for CodeQL JS/TS analysis)
+        if: matrix.language == 'javascript-typescript'
+        run: cd frontend && npm ci
+
+      - uses: github/codeql-action/init@64d10c13136e1c5bce3e5fbde8d4906eeaafc885 # v3.30.6
+        with:
+          languages: ${{ matrix.language }}
+          config: |
+            paths:
+              - ${{ matrix.language == 'go' && '.' || 'frontend/src' }}
+            paths-ignore:
+              - frontend/dist
+              - engine/target
+
+      - uses: github/codeql-action/autobuild@64d10c13136e1c5bce3e5fbde8d4906eeaafc885 # v3.30.6
+
+      - uses: github/codeql-action/analyze@64d10c13136e1c5bce3e5fbde8d4906eeaafc885 # v3.30.6
+        with:
+          category: "language:${{ matrix.language }}"
+
+  dependency-review:
+    name: Dependency review (PRs)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@595b5aeba73380359d98a5e087f648dbb0edce1b # v4.7.3
+        with:
+          fail-on-severity: high
+
+  vuln-scan:
+    name: Vulnerability scanning (govulncheck + cargo-audit)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27.5"
+
+      - name: govulncheck (pinned)
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: cargo-audit (RustSec, pinned)
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo install cargo-audit --version 0.23.0 --locked
+          cd engine
+          cargo audit --file Cargo.lock

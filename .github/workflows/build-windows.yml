@@ -1,0 +1,196 @@
+# RUSBT Windows x64 build, test and packaging pipeline.
+#
+# Toolchain pins (brief §2): Go 1.27.5, Rust 1.101.0, Wails v3.2.0 (module +
+# @wailsio/runtime 3.2.0 via lockfile), Node via package-lock.json.
+# All GitHub Actions are pinned to verified full commit SHAs (brief §9/§17.10).
+#
+# Truthfulness contract (brief §11 GATE H): this pipeline compiles and tests
+# the Windows target on a hosted Windows Server runner. Success here is NOT
+# proof of USB4 hardware behavior; physical two-PC gates remain separate
+# (docs/testing-matrix.md).
+
+name: build-windows
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  GO_VERSION: "1.27.5"
+  RUST_VERSION: "1.101.0"
+  WAILS_VERSION: "3.2.0"
+
+jobs:
+  build:
+    name: Build & test (windows-2025 x64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+
+      - name: Set up Node (lockfile-pinned)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.15.1
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Rust ${{ env.RUST_VERSION }} (explicit, not runner default)
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST_VERSION
+          rustc --version
+          go version
+          node --version
+
+      # ---- Gate 1: frontend ----
+      - name: Frontend install (frozen), lint, tests, production build
+        run: |
+          cd frontend
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+      # ---- Gate 2: Go ----
+      - name: Go format check
+        run: |
+          $fmt = gofmt -l .
+          if ($fmt) { Write-Host "gofmt needed on: $fmt"; exit 1 }
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test
+        run: go test -count=1 ./...
+
+      # ---- Gate 3: Rust ----
+      - name: Rust format check
+        run: cargo fmt --check
+
+      - name: Rust clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests (locked)
+        run: cargo test --locked
+
+      - name: Loopback selftest (hosted SIMULATED — not USB4 hardware proof)
+        run: cargo run --locked -- --selftest-loopback
+
+      # ---- Gate 6/7: Windows x64 builds ----
+      - name: Build rusbt-engine.exe (release, locked)
+        run: cargo build --release --locked
+
+      - name: Compute engine SHA-256 for integrity pinning
+        id: enginehash
+        run: |
+          $h = (Get-FileHash engine/target/release/rusbt-engine.exe -Algorithm SHA256).Hash.ToLower()
+          "hash=$h" >> $env:GITHUB_OUTPUT
+          Write-Host "engine sha256: $h"
+
+      - name: Build RUSBT.exe (AMD64, Wails embedded assets, pinned engine hash)
+        env:
+          ENGINE_SHA: ${{ steps.enginehash.outputs.hash }}
+        run: |
+          go build -trimpath -ldflags "-s -w -X rusbt/app.Version=$env:GITHUB_REF_NAME -X rusbt/internal/engine.expectedEngineSHA=$env:ENGINE_SHA" -o bin/RUSBT.exe .
+
+      # ---- Gate 8: PE architecture verification ----
+      - name: Verify PE machine type is AMD64 (0x8664)
+        run: ./build/verify-pe.ps1 -Path bin/RUSBT.exe, engine/target/release/rusbt-engine.exe
+
+      # ---- Gate 10: hosted smoke tests ----
+      - name: Smoke test engine --version
+        run: |
+          $v = & engine/target/release/rusbt-engine.exe --version
+          Write-Host $v
+          if ($v -notmatch "rusbt-engine \d+\.\d+\.\d+") { exit 1 }
+
+      - name: Smoke test RUSBT.exe --version
+        run: |
+          $p = Start-Process -FilePath bin/RUSBT.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow -RedirectStandardOutput rusbt-version.txt
+          Get-Content rusbt-version.txt
+          if ((Get-Content rusbt-version.txt -Raw) -notmatch "RUSBT \d+\.\d+\.\d+") { exit 1 }
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      # ---- Gate 9: portable ZIP assembly + integrity ----
+      - name: Package portable ZIP
+        run: ./build/package.ps1 -EnginePath engine/target/release/rusbt-engine.exe -AppPath bin/RUSBT.exe -OutDir artifacts
+
+      - name: SBOM + license inventory (pinned tool versions)
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... || Write-Host "##vso[task.logissue type=warning]govulncheck findings above"
+          go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -json -output artifacts/sbom-go.cdx.json .
+          python build/sbom-cargo.py engine/Cargo.lock artifacts/sbom-cargo.json
+          node -e "const l=require('./frontend/package-lock.json');const fs=require('fs');const pkgs=Object.entries(l.packages||{}).filter(([k])=>k).map(([k,v])=>({name:k.replace('node_modules/',''),version:v.version}));fs.writeFileSync('artifacts/sbom-npm.json',JSON.stringify({components:pkgs},null,2))"
+
+      - name: Collect build metadata
+        run: |
+          $meta = @{
+            go = (& go version)
+            rust = (& rustc --version)
+            node = (& node --version)
+            wails_runtime = "3.2.0"
+            commit = "$env:GITHUB_SHA"
+            machine = "AMD64 (0x8664 verified)"
+          } | ConvertTo-Json
+          Set-Content -Path artifacts/build-meta.json -Value $meta
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RUSBT-win-x64-${{ github.sha }}
+          path: |
+            artifacts/**
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Draft GitHub release (manual dispatch only)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write  # isolated to this job (brief §9)
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: RUSBT-win-x64-${{ github.sha }}
+          path: artifacts
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "$env:GITHUB_REF_NAME"
+          gh release create "$tag" --draft --verify-tag `
+            --title "RUSBT $tag (win-x64, unsigned)" `
+            --notes "Portable Windows x64 build. SHA-256 checksums and SBOMs included. Unsigned binaries; verify checksums before use. Hosted-runner tests are not USB4 hardware proof." `
+            artifacts/RUSBT-portable-win-x64.zip `
+            artifacts/RUSBT-portable-win-x64.zip.sha256 `
+            artifacts/sbom-go.cdx.json artifacts/sbom-cargo.json artifacts/sbom-npm.json artifacts/build-meta.json
