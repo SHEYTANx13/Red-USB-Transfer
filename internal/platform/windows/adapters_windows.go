@@ -68,17 +68,21 @@ func cStringToGo(p *byte) string {
 	return string(b)
 }
 
-// hasIPv4LinkLocal reports whether the adapter has an IPv4 link-local
-// (169.254/16) address — the documented norm for USB4NET.
-func hasIPv4LinkLocal(first *windows.IpAdapterUnicastAddress) bool {
+// firstIPv4LinkLocal returns the adapter's IPv4 link-local (169.254/16)
+// address — the documented norm for USB4NET — so the transfer engine can
+// bind to the exact address instead of guessing.
+func firstIPv4LinkLocal(first *windows.IpAdapterUnicastAddress) (string, bool) {
 	for a := first; a != nil; a = a.Next {
 		ip := a.Address.IP()
 		if ip == nil {
 			continue
 		}
-		return ip.IsLinkLocalUnicast()
+		ip4 := ip.To4()
+		if ip4 != nil && ip4.IsLinkLocalUnicast() {
+			return ip4.String(), true
+		}
 	}
-	return false
+	return "", false
 }
 
 // enumerateAdapters gathers facts for every present network adapter using
@@ -114,13 +118,16 @@ func enumerateAdapters() ([]classify.AdapterFacts, error) {
 			guid = cStringToGo(a.AdapterName)
 		}
 		f := classify.AdapterFacts{
-			InterfaceIndex:   int(a.IfIndex),
-			AdapterGUID:      guid,
-			FriendlyName:     utf16PtrString(a.FriendlyName),
-			Description:      utf16PtrString(a.Description),
-			IfType:           a.IfType,
-			OperStatus:       a.OperStatus,
-			HasIPv4LinkLocal: hasIPv4LinkLocal(a.FirstUnicastAddress),
+			InterfaceIndex: int(a.IfIndex),
+			AdapterGUID:    guid,
+			FriendlyName:   utf16PtrString(a.FriendlyName),
+			Description:    utf16PtrString(a.Description),
+			IfType:         a.IfType,
+			OperStatus:     a.OperStatus,
+		}
+		if ll, ok := firstIPv4LinkLocal(a.FirstUnicastAddress); ok {
+			f.HasIPv4LinkLocal = true
+			f.LocalIPv4 = ll
 		}
 		if d, ok := devInfo[normalizeGUID(guid)]; ok {
 			f.ServiceName = d.Service

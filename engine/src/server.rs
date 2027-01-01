@@ -16,10 +16,10 @@ pub async fn serve_control(pipe_path: &str, st: Arc<EngineState>) -> Result<(), 
     tracing::info!(path = %pipe_path, "control socket listening");
     loop {
         match listener.accept().await {
-            Ok((mut sock, _)) => {
+            Ok((sock, _)) => {
                 let st = st.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve_session(&mut sock, st).await {
+                    if let Err(e) = serve_session(sock, st).await {
                         tracing::debug!(%e, "control session ended");
                     }
                 });
@@ -50,8 +50,7 @@ pub async fn serve_control(pipe_path: &str, st: Arc<EngineState>) -> Result<(), 
         let client = server;
         let st = st.clone();
         tokio::spawn(async move {
-            let mut client = client;
-            if let Err(e) = serve_session(&mut client, st).await {
+            if let Err(e) = serve_session(client, st).await {
                 tracing::debug!(%e, "control session ended");
             }
         });

@@ -16,6 +16,17 @@ pub struct Request {
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_version: String,
+    /// Display name for discovery announcements and pair requests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_name: String,
+    /// Caller-supplied idempotency key: repeating create_transfer with the
+    /// same request_id must not create a second job (update plan §7.2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
+    /// Requested sender chunk window (in-flight chunks, 1-8). The receiver
+    /// clamps it via the FileBegin reply; 0 means stop-and-wait (window 1).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub window: u32,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub if_index: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -110,6 +121,8 @@ pub struct Event {
     pub bytes_verified: u64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub files_done: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub files_total: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub current_file: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

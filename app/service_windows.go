@@ -21,7 +21,7 @@ func (s *AppService) wirePlatformNotifications() {
 	go func() {
 		for {
 			select {
-			case <-s.stopRead:
+			case <-s.rootCtx.Done():
 				return
 			case <-ns.CMEvents:
 				s.scanner.Trigger()

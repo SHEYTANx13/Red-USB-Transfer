@@ -53,7 +53,7 @@ def main() -> int:
 
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for rel in files:
-            zi = zipfile.ZipInfo(str(rel), date_time=(2026, 12, 31, 0, 0, 0))
+            zi = zipfile.ZipInfo(str(rel), date_time=(2027, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             zf.writestr(zi, (root.parent / rel).read_bytes())

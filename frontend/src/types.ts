@@ -10,6 +10,7 @@ export interface AdapterFacts {
   IfType: number;
   OperStatus: number;
   HasIPv4LinkLocal: boolean;
+  LocalIPv4?: string;
   ServiceName: string;
   DriverDesc: string;
   HardwareIDs: string[];
@@ -52,11 +53,23 @@ export interface ConnState {
   Version: string;
 }
 
+export type JobState =
+  | "queued"
+  | "preparing"
+  | "running"
+  | "paused"
+  | "awaiting-conflict"
+  | "verifying"
+  | "committing"
+  | "completed"
+  | "failed"
+  | "canceled";
+
 export interface Job {
   id: string;
   direction: string;
   peerName: string;
-  state: string;
+  state: JobState | string;
   bytesTotal: number;
   bytesDone: number;
   bytesVerified: number;
@@ -64,6 +77,30 @@ export interface Job {
   filesDone: number;
   currentFile?: string;
   error?: string;
+  conflictFile?: string;
+  conflictPath?: string;
+}
+
+// Full queue snapshot envelope: carries the backend revision so a late
+// snapshot can never overwrite a newer delta (update plan §5.H/§8).
+export interface QueueEnvelope {
+  rev: number;
+  jobs: Job[];
+}
+
+// Compact per-job progress delta (coalesced at the backend, update plan §8).
+export interface QueueDelta {
+  id: string;
+  bytesDone?: number;
+  bytesVerified?: number;
+  bytesTotal?: number;
+  filesDone?: number;
+  currentFile?: string;
+}
+
+export interface QueueDeltaEnvelope {
+  rev: number;
+  jobs: QueueDelta[];
 }
 
 export interface PeerRecord {
@@ -100,4 +137,9 @@ export interface PairRequestEvent {
 export interface EngineStatusEvent {
   running: boolean;
   error?: string;
+}
+
+export interface LifecycleEvent {
+  phase: string;
+  ts: string;
 }

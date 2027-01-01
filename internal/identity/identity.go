@@ -97,6 +97,20 @@ func (k *KeyMaterial) TLSCertificate() (tls.Certificate, error) {
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
+// IdentityPEM returns the identity as PEM blocks for delivery to the Rust
+// engine over the user-scoped control channel (set_identity). The private
+// key leaves this process only through that local, user-secured channel and
+// is held in engine memory only (never persisted, never logged).
+func (k *KeyMaterial) IdentityPEM() (certPEM string, keyPEM string, err error) {
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.Cert.Raw})
+	keyDER, err := x509.MarshalECPrivateKey(k.Private)
+	if err != nil {
+		return "", "", fmt.Errorf("marshal identity key: %w", err)
+	}
+	key := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return string(cert), string(key), nil
+}
+
 // ErrUnpaired is returned when a peer fingerprint is not in the trust store.
 var ErrUnpaired = errors.New("identity: peer is not paired")
 

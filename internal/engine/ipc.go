@@ -30,6 +30,14 @@ type Request struct {
 	// hello
 	ClientVersion string `json:"client_version,omitempty"`
 
+	// set_identity: display name for discovery announcements.
+	DeviceName string `json:"device_name,omitempty"`
+
+	// create_transfer: idempotency key (repeating with the same id must not
+	// create a second job) and requested chunk window (1-8 in-flight chunks).
+	RequestID    string `json:"request_id,omitempty"`
+	WindowChunks uint32 `json:"window,omitempty"`
+
 	// select_interface
 	IfIndex int    `json:"if_index,omitempty"`
 	LocalIP string `json:"local_ip,omitempty"`
@@ -87,6 +95,7 @@ type Event struct {
 	BytesDone     uint64 `json:"bytes_done,omitempty"`
 	BytesVerified uint64 `json:"bytes_verified,omitempty"`
 	FilesDone     int    `json:"files_done,omitempty"`
+	FilesTotal    int    `json:"files_total,omitempty"`
 	CurrentFile   string `json:"current_file,omitempty"`
 
 	// job_file / job_conflict

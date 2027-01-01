@@ -30,6 +30,10 @@ type Job struct {
 	FilesDone     int      `json:"filesDone"`
 	CurrentFile   string   `json:"currentFile,omitempty"`
 	Error         string   `json:"error,omitempty"`
+	// ConflictFile/ConflictPath are set when the engine parked the job on a
+	// destination collision (policy "ask") awaiting the user's decision.
+	ConflictFile string `json:"conflictFile,omitempty"`
+	ConflictPath string `json:"conflictPath,omitempty"`
 }
 
 // Queue aggregates jobs and derives simple summaries. It is safe for use from
@@ -73,6 +77,12 @@ func (q *Queue) ApplyJobAdded(j Job) {
 
 // ApplyProgress updates counters; bytes only ever move forward.
 func (q *Queue) ApplyProgress(id string, bytesDone, bytesVerified uint64, currentFile string) {
+	q.ApplyProgressFull(id, bytesDone, bytesVerified, 0, 0, 0, currentFile)
+}
+
+// ApplyProgressFull also applies engine-reported totals/files-done so the
+// UI shows real sizes once the manifest is known (values never regress).
+func (q *Queue) ApplyProgressFull(id string, bytesDone, bytesVerified, bytesTotal uint64, filesDone, filesTotal int, currentFile string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	j, ok := q.jobs[id]
@@ -85,12 +95,52 @@ func (q *Queue) ApplyProgress(id string, bytesDone, bytesVerified uint64, curren
 	if bytesVerified > j.BytesVerified {
 		j.BytesVerified = bytesVerified
 	}
+	if bytesTotal > j.BytesTotal {
+		j.BytesTotal = bytesTotal
+	}
+	if filesTotal > j.FileCount {
+		j.FileCount = filesTotal
+	}
+	if filesDone > j.FilesDone {
+		j.FilesDone = filesDone
+	}
 	if currentFile != "" {
 		j.CurrentFile = currentFile
 	}
 	if j.State == JobQueued || j.State == JobPaused {
 		j.State = JobRunning
 	}
+}
+
+// ApplyConflict parks the job awaiting the user's collision decision.
+func (q *Queue) ApplyConflict(id, fileID, path string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j, ok := q.jobs[id]
+	if !ok {
+		return
+	}
+	j.State = JobConflict
+	j.ConflictFile = fileID
+	j.ConflictPath = path
+}
+
+// ClearTerminal removes completed/failed/canceled jobs from the visible
+// history. Active, paused and recoverable jobs are never touched (update
+// plan §7.3: safe clear without deleting recoverable work).
+func (q *Queue) ClearTerminal() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	kept := q.order[:0]
+	for _, id := range q.order {
+		j, ok := q.jobs[id]
+		if ok && (j.State == JobCompleted || j.State == JobFailed || j.State == JobCanceled) {
+			delete(q.jobs, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	q.order = kept
 }
 
 // ApplyState transitions a job into a terminal or user-controlled state.

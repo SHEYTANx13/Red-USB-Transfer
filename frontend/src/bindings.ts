@@ -21,6 +21,9 @@ export const api = {
   cancelTransfer: (job: string) => Call.ByName(`${svc}.CancelTransfer`, job),
   resolveConflict: (job: string, file: string, policy: string) =>
     Call.ByName(`${svc}.ResolveConflict`, job, file, policy),
+  clearCompleted: () => Call.ByName(`${svc}.ClearCompleted`),
+  retryEngine: () => Call.ByName(`${svc}.RetryEngine`),
+  getLifecyclePhase: () => Call.ByName(`${svc}.GetLifecyclePhase`),
   pairConfirm: (fingerprint: string) => Call.ByName(`${svc}.PairConfirm`, fingerprint),
   pairReject: (fingerprint: string) => Call.ByName(`${svc}.PairReject`, fingerprint),
   listPairedPeers: () => Call.ByName(`${svc}.ListPairedPeers`),

@@ -58,6 +58,20 @@ pairing store plus user confirmation on both endpoints.
 | `discovery` | interface-scoped UDP announcements (untrusted hints) |
 | `bench`/`selftest` | synthetic benchmarks and the loopback end-to-end proof |
 
+## Sessions and the scheduler (engine)
+
+The engine tracks LIVE peer sessions (authenticated TLS + current trust +
+frames flowing) in a registry with heartbeat liveness and 90 s idle reaping.
+`has_peer_session` is registry-only: a trusted-but-idle listener is never a
+session. The scheduler owns the job queue end-to-end: secure-random job
+ids, request-id dedupe, the legal state machine
+(queued→preparing→running→paused/awaiting-conflict→verifying→committing→
+completed, plus failed/canceled), bounded active-job limits, cooperative
+pause/resume/cancel, and an `ask` conflict gate answered from the UI.
+Senders dial the peer's live session address; receivers fail closed unless
+a receive job was prepared first (no unsolicited transfers). Progress
+events are coalesced (150 ms compact deltas; state changes immediate).
+
 ## Lifecycle
 
 1. `RUSBT.exe` parses flags (`--version`, `--diagnostics`, `--portable`,

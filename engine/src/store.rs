@@ -165,8 +165,8 @@ pub fn temp_path(final_path: &Path) -> PathBuf {
     final_path.with_file_name(format!(".rusbt-tmp-{}", name))
 }
 
-#[allow(dead_code)]
-fn renamed_variant(p: &Path) -> PathBuf {
+/// Deterministic "name (1)" variant used by the rename conflict policy.
+pub fn renamed_variant(p: &Path) -> PathBuf {
     let stem = p
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

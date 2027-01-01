@@ -19,3 +19,8 @@ Summary for reviewers:
   root; reparse points refused).
 - BLAKE3 per chunk (id + offset + bytes) and per file before commit;
   staging + atomic rename; journal-driven resume only after revalidation.
+- Bounded negotiated chunk window (1-8, receiver-clamped, stop-and-wait
+  fallback) — ordering and durability semantics unchanged.
+- Live-session semantics: heartbeat + 90 s idle reap; `trusted && listening`
+  is never reported as a connected peer; conflicts park the job on an
+  explicit user decision (never silent overwrite).

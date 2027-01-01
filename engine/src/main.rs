@@ -15,8 +15,10 @@ mod manifest;
 mod pathcheck;
 mod pipeline;
 mod protocol;
+mod scheduler;
 mod selftest;
 mod server;
+mod session;
 mod state;
 mod store;
 mod transport;
@@ -114,6 +116,13 @@ fn main() {
 
     rt.block_on(async move {
         let st = Arc::new(EngineState::new());
+        if let Some(dir) = log_dir.as_deref() {
+            // Journals persist next to the engine's own logs so interrupted
+            // receives can resume across engine restarts (update plan §7.2).
+            let _ = st
+                .set_journal_dir(std::path::Path::new(dir).join("journals"))
+                .await;
+        }
         tracing::info!("engine starting",);
         if let Err(e) = server::serve_control(&pipe_path, st).await {
             tracing::error!(%e, "control server failed");

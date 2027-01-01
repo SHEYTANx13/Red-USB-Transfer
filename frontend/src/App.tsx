@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, on } from "./bindings";
 import type {
   ConnState,
   EngineStatusEvent,
   IdentityInfo,
   Job,
+  LifecycleEvent,
   PairRequestEvent,
   PeerRecord,
+  QueueDelta,
+  QueueEnvelope,
   Settings,
 } from "./types";
 import { ConnectionPanel } from "./components/ConnectionPanel";
@@ -25,34 +28,70 @@ export function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [pairReq, setPairReq] = useState<PairRequestEvent | null>(null);
   const [engine, setEngine] = useState<EngineStatusEvent>({ running: false });
+  const [phase, setPhase] = useState<string>("");
   const [tab, setTab] = useState<Tab>("transfer");
   const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState({ conn: false, identity: false, jobs: false, peers: false, settings: false });
 
+  // Backend revision guard: events subscribed BEFORE the initial fetch, so a
+  // snapshot that raced with newer events can never overwrite them
+  // (update plan §5.H/§8).
+  const revRef = useRef(0);
+  const applyRev = (rev: number | undefined): boolean => {
+    if (typeof rev !== "number" || rev <= revRef.current) return false;
+    revRef.current = rev;
+    return true;
+  };
+
+  // Independent per-panel loads: one failed API must not hold back the
+  // others (update plan §5.G).
   const refreshAll = useCallback(async () => {
-    try {
-      const [c, id, q, p, s] = await Promise.all([
-        api.getConnectionState(),
-        api.getDeviceIdentity(),
-        api.getQueue(),
-        api.listPairedPeers(),
-        api.getSettings(),
-      ]);
-      setConn(unwrap(c));
-      setIdentity(unwrap(id));
-      setJobs(unwrap(q) ?? []);
-      setPeers(unwrap(p) ?? []);
-      setSettings(unwrap(s));
-      setError(null);
-    } catch (e) {
-      setError(String(e));
-    }
+    const task = async <T,>(key: keyof typeof loaded, call: () => Promise<unknown>, set: (v: T) => void) => {
+      try {
+        set((await call()) as T);
+        setLoaded((l) => ({ ...l, [key]: true }));
+      } catch (e) {
+        if (key === "conn") setError(String(e)); // only the shell reports a banner
+        setLoaded((l) => ({ ...l, [key]: true }));
+      }
+    };
+    await Promise.all([
+      task("conn", api.getConnectionState, setConn),
+      task("identity", api.getDeviceIdentity, setIdentity),
+      task("jobs", api.getQueue, (v: unknown) => setJobs((v as Job[]) ?? [])),
+      task("peers", api.listPairedPeers, (v: unknown) => setPeers((v as PeerRecord[]) ?? [])),
+      task("settings", api.getSettings, setSettings),
+    ]);
   }, []);
 
   useEffect(() => {
-    void refreshAll();
+    // Register ALL event listeners before requesting the initial snapshot
+    // (update plan §5.H).
     const subs: Array<() => void> = [
       on("rusbt:linkstate", (d) => setConn(d as ConnState)),
-      on("rusbt:queue", (d) => setJobs((d as Job[]) ?? [])),
+      on("rusbt:queue", (d) => {
+        const env = d as QueueEnvelope;
+        if (!applyRev(env?.rev)) return;
+        setJobs(env.jobs ?? []);
+      }),
+      on("rusbt:queue_delta", (d) => {
+        const env = d as { rev: number; jobs: QueueDelta[] };
+        if (!applyRev(env?.rev)) return;
+        setJobs((prev) =>
+          prev.map((j) => {
+            const delta = env.jobs?.find((x) => x.id === j.id);
+            if (!delta) return j;
+            return {
+              ...j,
+              bytesDone: delta.bytesDone ?? j.bytesDone,
+              bytesVerified: delta.bytesVerified ?? j.bytesVerified,
+              bytesTotal: delta.bytesTotal ?? j.bytesTotal,
+              filesDone: delta.filesDone ?? j.filesDone,
+              currentFile: delta.currentFile ?? j.currentFile,
+            };
+          }),
+        );
+      }),
       on("rusbt:pair_request", (d) => {
         const ev = d as PairRequestEvent;
         if (ev.resolved) {
@@ -64,9 +103,14 @@ export function App() {
       }),
       on("rusbt:peers", (d) => setPeers((d as PeerRecord[]) ?? [])),
       on("rusbt:engine", (d) => setEngine(d as EngineStatusEvent)),
+      on("rusbt:lifecycle", (d) => setPhase((d as LifecycleEvent)?.phase ?? "")),
     ];
+    // Subscribed; now hydrate.
+    void refreshAll();
     return () => subs.forEach((unsub) => { try { unsub(); } catch { /* runtime not ready */ } });
   }, [refreshAll]);
+
+  const engineOffline = !engine.running;
 
   return (
     <div className="app">
@@ -85,7 +129,7 @@ export function App() {
               <span className="identity-fp mono">{identity.fingerprint.slice(0, 16)}…</span>
             </>
           ) : (
-            <span>loading identity…</span>
+            <span className="skeleton">loading identity…</span>
           )}
         </div>
       </header>
@@ -104,26 +148,46 @@ export function App() {
         ))}
         <div className="spacer" />
         <span className={`engine-dot ${engine.running ? "ok" : "bad"}`} title={engine.error ?? "engine running"} />
-        <span className="engine-label">{engine.running ? "engine running" : "engine offline"}</span>
+        <span className="engine-label">
+          {engine.running ? "engine running" : "engine offline"}
+          {phase ? ` · ${phase}` : ""}
+        </span>
       </nav>
 
+      {engineOffline && (
+        <div className="banner error" role="alert">
+          <span>Transfer engine is offline{engine.error ? `: ${engine.error}` : "."}</span>
+          <button
+            className="btn small"
+            onClick={() => {
+              void api.retryEngine();
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {error && <div className="banner error">UI/backend error: {error}</div>}
 
       <main>
         {tab === "transfer" && (
           <>
             <ConnectionPanel conn={conn} onRefresh={refreshAll} />
-            <QueuePanel jobs={jobs} />
+            <QueuePanel jobs={jobs} loaded={loaded.jobs} onClearCompleted={() => { void api.clearCompleted(); }} />
           </>
         )}
         {tab === "diagnostics" && <DiagnosticsPanel conn={conn} />}
-        {tab === "settings" && settings && (
-          <SettingsPanel
-            settings={settings}
-            peers={peers}
-            onSaved={(s) => { setSettings(s); void api.saveSettings(s); }}
-            onRefresh={refreshAll}
-          />
+        {tab === "settings" && (
+          settings ? (
+            <SettingsPanel
+              settings={settings}
+              peers={peers}
+              onSaved={(s) => { setSettings(s); void api.saveSettings(s); }}
+              onRefresh={refreshAll}
+            />
+          ) : (
+            <div className="panel"><div className="skeleton">loading settings…</div></div>
+          )
         )}
       </main>
 
@@ -136,9 +200,4 @@ export function App() {
       )}
     </div>
   );
-}
-
-// Wails v3 Call resolves with the raw return value; unwrap defensively.
-function unwrap<T>(v: unknown): T {
-  return v as T;
 }

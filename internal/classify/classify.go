@@ -65,10 +65,13 @@ type AdapterFacts struct {
 	IfType           uint32
 	OperStatus       uint32
 	HasIPv4LinkLocal bool
-	ServiceName      string
-	DriverDesc       string
-	HardwareIDs      []string
-	CompatibleIDs    []string
+	// LocalIPv4 is the actual IPv4 link-local address string (169.254/16)
+	// when HasIPv4LinkLocal; the transfer engine binds to it exactly.
+	LocalIPv4     string
+	ServiceName   string
+	DriverDesc    string
+	HardwareIDs   []string
+	CompatibleIDs []string
 	// BridgeProfilesEnabled lists user-enabled compatibility profiles for
 	// active bridge cables, e.g. by vendor prefix of DriverDesc.
 	BridgeProfilesEnabled []string

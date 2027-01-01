@@ -62,3 +62,24 @@ cold/warm cache labeled and repeated runs (median/p95).
 - No compression by default; no process priority elevation; power
   management untouched (sleep can interrupt a transfer — warned, never
   changed).
+
+## Chunk-window benchmark (2027-01-01 — loopback, SIMULATED, NOT USB4)
+
+The sender pipeline now supports a bounded, per-file negotiated window
+(receiver clamps via FileBegin; window 1 = previous stop-and-wait). The
+loopback selftest measures 8 MiB through pinned TLS 1.3 on 127.0.0.1
+(1 MiB chunks):
+
+| window | throughput (MiB/s) | notes |
+| --- | --- | --- |
+| 1 | ~257 | stop-and-wait baseline |
+| 2 | ~306-342 | |
+| 4 | ~318-345 | default for "balanced" mode |
+| 8 | ~313-363 | cap; "maximum" mode |
+
+Run-to-run variance on a 2-core shared sandbox is several percent; treat
+these numbers as mechanism proof only. They say NOTHING about USB4NET
+throughput — the physical NTTTCP-vs-RUSBT matrix in the section below is
+the only evidence that counts for hardware claims. Window selection may be
+re-tuned once physical measurements exist; memory in flight stays bounded
+at window × chunk size (max 8 × 64 MiB hard cap, default 4 × 4 MiB).

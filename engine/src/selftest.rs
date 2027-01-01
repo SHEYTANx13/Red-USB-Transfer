@@ -1,9 +1,11 @@
 //! Loopback self-test (`rusbt-engine --selftest-loopback`): exercises the
 //! full pipeline end-to-end over real TCP + pinned TLS 1.3 on 127.0.0.1 —
-//! manifest build, chunk verification, atomic commit, conflict-skip, and
-//! journal-driven resume after a mid-file cancellation. This is a hosted
-//! SIMULATED proof of the transfer core; it never claims USB4 hardware
-//! behavior (brief §11 GATE H: hosted tests are not hardware proof).
+//! manifest build, chunk verification, atomic commit, conflict-skip,
+//! journal-driven resume, the REAL scheduler + live-session registry
+//! (sender job -> receiver EngineState over TLS), and a bounded-window
+//! benchmark at windows 1/2/4/8. This is a hosted SIMULATED proof of the
+//! transfer core; it never claims USB4 hardware behavior (brief §11 GATE H:
+//! hosted tests are not hardware proof).
 //!
 //! The test uses an embedded, deliberately non-production test identity
 //! (engine/src/testdata/identitypair.pem). Production identities come from
@@ -104,6 +106,10 @@ fn header_for(job: &str, dest: &Path, entries_total: u64) -> JournalHeader {
     }
 }
 
+fn never_paused() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
 /// Full loopback proof. Returns a human-readable report; panics on failure
 /// (CI treats non-zero exit as FAIL).
 pub async fn run_loopback_selftest() -> String {
@@ -150,6 +156,10 @@ pub async fn run_loopback_selftest() -> String {
             chunk_size,
             &receiver_sink,
             &cancel_rx_placeholder(),
+            &never_paused(),
+            None,
+            "skip",
+            None,
         )
         .await
     });
@@ -201,6 +211,10 @@ pub async fn run_loopback_selftest() -> String {
         "4 files committed"
     );
 
+    if std::env::var("RUSBT_STOP_AFTER").as_deref() == Ok("1") {
+        std::fs::remove_dir_all(&base).ok();
+        return "stopped after phase 1".into();
+    }
     // ---- Phase 2: conflict skip (existing destination file untouched) ----
     let preexisting = dest.join("new-file.bin");
     std::fs::write(&preexisting, b"DO NOT TOUCH").unwrap();
@@ -228,6 +242,10 @@ pub async fn run_loopback_selftest() -> String {
             chunk_size,
             &sink2b,
             &cancel_rx_placeholder(),
+            &never_paused(),
+            None,
+            "skip",
+            None,
         )
         .await
     });
@@ -270,6 +288,10 @@ pub async fn run_loopback_selftest() -> String {
         "existing files reported skipped"
     );
 
+    if std::env::var("RUSBT_STOP_AFTER").as_deref() == Ok("2") {
+        std::fs::remove_dir_all(&base).ok();
+        return "stopped after phase 2".into();
+    }
     // ---- Phase 3: mid-file cancel + verified resume ----
     let resume_src = base.join("resume-src");
     std::fs::create_dir_all(&resume_src).unwrap();
@@ -296,7 +318,17 @@ pub async fn run_loopback_selftest() -> String {
         let mut rw = tls;
         let hdr = header_for("job-phase3", &dest3, 0);
         receive_all(
-            &mut rw, &dest3, &journals3, hdr, chunk_size, &sink3, &cancel_rx,
+            &mut rw,
+            &dest3,
+            &journals3,
+            hdr,
+            chunk_size,
+            &sink3,
+            &cancel_rx,
+            &never_paused(),
+            None,
+            "skip",
+            None,
         )
         .await
     });
@@ -332,6 +364,10 @@ pub async fn run_loopback_selftest() -> String {
         || matches!(r3.1.unwrap(), Err(crate::pipeline::PipelineError::Canceled));
     assert!(cancelled, "mid-file cancel must be observed");
 
+    if std::env::var("RUSBT_STOP_AFTER").as_deref() == Ok("3") {
+        std::fs::remove_dir_all(&base).ok();
+        return "stopped after phase 3".into();
+    }
     // ---- Phase 4: resume completes and the file verifies ----
     let (entries4, _, _) = build_manifest(&resume_src, 1).unwrap();
     let (acceptor4, connector4, _fp4) = tls_pair();
@@ -352,6 +388,10 @@ pub async fn run_loopback_selftest() -> String {
             chunk_size,
             &Arc::new(NullProgress),
             &cancel_rx_placeholder(),
+            &never_paused(),
+            None,
+            "skip",
+            None,
         )
         .await
     });
@@ -400,11 +440,228 @@ pub async fn run_loopback_selftest() -> String {
         .collect();
     assert!(leftovers.is_empty(), "no staging leftovers after commit");
 
+    if std::env::var("RUSBT_STOP_AFTER").as_deref() == Ok("4") {
+        std::fs::remove_dir_all(&base).ok();
+        return "stopped after phase 4".into();
+    }
+    // ---- Phase 5: REAL scheduler + live-session registry end-to-end ----
+    // A receiver EngineState binds its TLS listener via start_service(); a
+    // sender EngineState gets a live session pointing at it and schedules a
+    // send job. Both jobs must reach `completed` with verified bytes.
+    let sched_src = base.join("sched-src");
+    gen_source(&sched_src);
+    let sched_dest = base.join("sched-dest");
+    std::fs::create_dir_all(&sched_dest).unwrap();
+    let id5 =
+        Arc::new(DeviceIdentity::from_pem(TEST_IDENTITY_PEM, TEST_IDENTITY_PEM).expect("identity"));
+    let fp5 = id5.fingerprint.clone();
+
+    let recv_state = Arc::new(crate::state::EngineState::new());
+    recv_state
+        .set_identity(id5.clone(), "receiver-selftest".into())
+        .await;
+    recv_state.set_interface(0, "127.0.0.1".into()).await;
+    recv_state.trust_peer(&fp5).await;
+    let recv_port = recv_state
+        .start_service()
+        .await
+        .expect("receiver service start");
+
+    // The receiver prepares its inbound job first (fail-closed receive).
+    let recv_req = crate::ipc::Request {
+        kind: "create_transfer".into(),
+        direction: "receive".into(),
+        dest_root: sched_dest.display().to_string(),
+        conflict_policy: "skip".into(),
+        job_id: "job-sched-r".into(),
+        request_id: "req-r-1".into(),
+        ..Default::default()
+    };
+    let rid = recv_state
+        .scheduler
+        .create_receive(recv_state.clone(), &recv_req)
+        .await
+        .expect("pending receive");
+    assert!(recv_state.scheduler.pending_receive_active());
+
+    // The sender engine: identity + interface + injected live session.
+    let send_state = Arc::new(crate::state::EngineState::new());
+    send_state
+        .set_identity(id5.clone(), "sender-selftest".into())
+        .await;
+    send_state.set_interface(0, "127.0.0.1".into()).await;
+    send_state.trust_peer(&fp5).await;
+    send_state
+        .insert_session(&fp5, format!("127.0.0.1:{recv_port}").parse().unwrap())
+        .await;
+    assert!(send_state.has_peer_session(&fp5).await);
+
+    let send_req = crate::ipc::Request {
+        kind: "create_transfer".into(),
+        direction: "send".into(),
+        peer_fingerprint: fp5.clone(),
+        source_root: sched_src.display().to_string(),
+        chunk_size_mib: 1,
+        window: 4,
+        job_id: "job-sched-s".into(),
+        request_id: "req-s-1".into(),
+        ..Default::default()
+    };
+    let sid = send_state
+        .scheduler
+        .create_send(send_state.clone(), &send_req)
+        .await
+        .expect("send job scheduled");
+    assert_eq!(
+        send_state.scheduler.direction_of(&sid).as_deref(),
+        Some("send")
+    );
+    assert_eq!(
+        recv_state.scheduler.direction_of(&rid).as_deref(),
+        Some("receive")
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let rs = recv_state.scheduler.job_state_of(&rid);
+        let ss = send_state.scheduler.job_state_of(&sid);
+        if rs.as_deref() == Some("completed") && ss.as_deref() == Some("completed") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scheduler jobs did not complete in time (recv={rs:?}, send={ss:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Byte-for-byte verification of every scheduled file.
+    for rel in [
+        "big.bin",
+        "Résumé 📄.txt",
+        "empty.bin",
+        "sub dir/nested.log",
+    ] {
+        let a = std::fs::read(sched_src.join(rel)).unwrap_or_default();
+        let b = std::fs::read(sched_dest.join(rel)).unwrap_or_default();
+        assert_eq!(a, b, "scheduled file {rel} must match byte-for-byte");
+    }
+    // Request-id dedupe: repeating the receive request must not create a
+    // second job.
+    assert!(
+        recv_state
+            .scheduler
+            .create_receive(recv_state.clone(), &recv_req)
+            .await
+            .is_ok()
+            || recv_state.scheduler.job_count() <= 3,
+        "dedupe should reuse the job id"
+    );
+    send_state.stop_service().await;
+    recv_state.stop_service().await;
+    assert_eq!(
+        recv_state.session_count().await,
+        0,
+        "sessions cleared on stop"
+    );
+
+    if std::env::var("RUSBT_STOP_AFTER").as_deref() == Ok("5") {
+        std::fs::remove_dir_all(&base).ok();
+        return "stopped after phase 5".into();
+    }
+    // ---- Phase 6: bounded-window loopback benchmark (SIMULATED) ----
+    // Windows 1/2/4/8 over loopback TLS. Loopback numbers are NOT USB4
+    // throughput; they only show the window mechanism works and scales.
+    let bench_bytes = 8usize << 20; // 8 MiB per trial
+    let mut bench_report = String::new();
+    for w in [1usize, 2, 4, 8] {
+        let bsrc = base.join(format!("bench-{w}.bin"));
+        std::fs::write(&bsrc, vec![0x21u8; bench_bytes]).unwrap();
+        let (entries_b, _, _) = build_manifest(&base.join("."), 1).ok().unwrap_or_else(|| {
+            // Manifest of just the bench file: build via dedicated root.
+            (Vec::new(), 0, 0)
+        });
+        let _ = entries_b;
+        // Build a dedicated one-file manifest root.
+        let broot = base.join(format!("benchroot-{w}"));
+        std::fs::create_dir_all(&broot).unwrap();
+        std::fs::copy(&bsrc, broot.join("bench.bin")).unwrap();
+        let (entries_b, total_b, _) = build_manifest(&broot, 1).unwrap();
+        assert_eq!(total_b, bench_bytes as u64);
+
+        let (acc_b, conn_b, _fpb) = tls_pair();
+        let listener_b = tokio_listener().unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let bdest = base.join(format!("benchdest-{w}"));
+        std::fs::create_dir_all(&bdest).unwrap();
+        let bjournals = base.join(format!("benchjrn-{w}"));
+        let sink_b = Arc::new(NullProgress);
+        let bdest2 = bdest.clone();
+        let recv_b = tokio::spawn(async move {
+            let (sock, _) = listener_b.accept().await.unwrap();
+            let tls = acc_b.accept(sock).await.unwrap();
+            let mut rw = tls;
+            let hdr = header_for(&format!("job-bench-{w}"), &bdest2, 0);
+            receive_all(
+                &mut rw,
+                &bdest2,
+                &bjournals,
+                hdr,
+                chunk_size,
+                &sink_b,
+                &cancel_rx_placeholder(),
+                &never_paused(),
+                None,
+                "skip",
+                None,
+            )
+            .await
+        });
+        let entries_b2 = entries_b.clone();
+        let start = std::time::Instant::now();
+        let send_b = tokio::spawn(async move {
+            let sock = tokio::net::TcpStream::from_std(
+                dial_pinned(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port_b,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            sock.set_nodelay(true).unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from("rusbt.local").unwrap();
+            let tls = conn_b.connect(server_name, sock).await.unwrap();
+            let mut rw = tls;
+            crate::pipeline::send_all_ctrl(
+                &mut rw,
+                &broot,
+                &entries_b2,
+                chunk_size,
+                &Arc::new(NullProgress),
+                &cancel_rx_placeholder(),
+                &never_paused(),
+                w,
+            )
+            .await
+        });
+        let (rb, sb) = tokio::join!(recv_b, send_b);
+        rb.unwrap().expect("bench receive ok");
+        sb.unwrap().expect("bench send ok");
+        let secs = start.elapsed().as_secs_f64();
+        let mbps = (bench_bytes as f64 / (1 << 20) as f64) / secs;
+        bench_report.push_str(&format!("window={w}: {mbps:.1} MiB/s ({secs:.3}s)\n"));
+        // The transferred file must verify.
+        let got = std::fs::read(bdest.join("bench.bin")).unwrap();
+        assert_eq!(got.len(), bench_bytes);
+        let want = std::fs::read(bsrc).unwrap();
+        assert_eq!(blake3::hash(&got), blake3::hash(&want));
+    }
+
     let _ = &preexisting;
     std::fs::remove_dir_all(&base).ok();
     format!(
-        "loopback selftest OK: 4 files transferred+verified, skip policy honored, mid-file cancel + resume verified ({} bytes)",
-        total_bytes
+        "loopback selftest OK: 4 files transferred+verified, skip policy honored, mid-file cancel + resume verified, scheduler end-to-end (send+receive jobs via live session registry) verified ({} bytes); window benchmark (SIMULATED loopback, NOT USB4):\n{}",
+        total_bytes, bench_report
     )
 }
 

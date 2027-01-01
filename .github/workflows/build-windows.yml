@@ -2,7 +2,16 @@
 #
 # Toolchain pins (brief §2): Go 1.27.5, Rust 1.101.0, Wails v3.2.0 (module +
 # @wailsio/runtime 3.2.0 via lockfile), Node via package-lock.json.
-# All GitHub Actions are pinned to verified full commit SHAs (brief §9/§17.10).
+# All GitHub Actions are pinned to verified full commit SHAs. Pins verified
+# against upstream tags at the 2027-01-01 update snapshot (update plan §2):
+#   actions/checkout v7.0.1            3d3c42e5aac5ba805825da76410c181273ba90b1
+#   actions/setup-go v7.1.0            d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+#   actions/setup-node v7.2.0          8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+#   actions/upload-artifact v7.0.2     cf430e030ddbb5b0abf93d22962f4752f3646cd9
+#   actions/download-artifact v8.0.2   9000827ccba6bdab643e8b6fd33ac0654aef8333
+#
+# checkout v7 is required by this repository's SHA-256 object format
+# (64-character commit IDs); v5 cannot fetch such refs.
 #
 # Truthfulness contract (brief §11 GATE H): this pipeline compiles and tests
 # the Windows target on a hosted Windows Server runner. Success here is NOT
@@ -40,19 +49,49 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      # Safe metadata only: no tokens, no env dumps, no secret values.
+      - name: Pre-checkout diagnostics
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'rusbt-ci-diagnostics'
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $lines = @(
+            "git: $(git --version)",
+            "GITHUB_SHA length: $($env:GITHUB_SHA.Length) (40=SHA-1, 64=SHA-256)",
+            "GITHUB_REF: $env:GITHUB_REF",
+            "GITHUB_EVENT_NAME: $env:GITHUB_EVENT_NAME",
+            "runner: $env:RUNNER_OS / $env:RUNNER_ARCH",
+            "run: $env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT",
+            "workflow: $env:GITHUB_WORKFLOW"
+          )
+          $lines | ForEach-Object { Write-Host $_ }
+          $lines | Set-Content -Path (Join-Path $d 'pre-checkout.txt')
+
       - name: Checkout
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Post-checkout git diagnostics
+        run: |
+          $lines = @(
+            "object-format: $(git rev-parse --show-object-format)",
+            "toplevel: $(git rev-parse --show-toplevel)",
+            "HEAD: $(git rev-parse HEAD)",
+            "checkout pin: actions/checkout v7.0.1 (3d3c42e5aac5ba805825da76410c181273ba90b1)"
+          )
+          $lines | ForEach-Object { Write-Host $_ }
+          $st = git status --short
+          if ($st) { $st | ForEach-Object { Write-Host "status: $_" } } else { Write-Host "status: clean" }
+          $lines | Add-Content -Path (Join-Path $env:RUNNER_TEMP 'rusbt-ci-diagnostics/post-checkout.txt')
+
       - name: Set up Go ${{ env.GO_VERSION }}
-        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
       - name: Set up Node (lockfile-pinned)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.15.1
           cache: npm
@@ -62,47 +101,49 @@ jobs:
         run: |
           rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy,rustfmt
           rustup default $env:RUST_VERSION
-          rustc --version
-          go version
-          node --version
+          ./build/Run-Gate.ps1 -Name toolchain-versions -Command { rustc --version; go version; node --version }
 
       # ---- Gate 1: frontend ----
       - name: Frontend install (frozen), lint, tests, production build
         run: |
-          cd frontend
-          npm ci
-          npm run lint
-          npm test
-          npm run build
+          ./build/Run-Gate.ps1 -Name frontend-ci -Command {
+            Set-Location frontend
+            npm ci
+            npm run lint
+            npm test
+            npm run build
+          }
 
       # ---- Gate 2: Go ----
       - name: Go format check
         run: |
-          $fmt = gofmt -l .
-          if ($fmt) { Write-Host "gofmt needed on: $fmt"; exit 1 }
+          ./build/Run-Gate.ps1 -Name go-fmt -Command {
+            $fmt = gofmt -l .
+            if ($fmt) { Write-Host "gofmt needed on: $fmt"; exit 1 }
+          }
 
       - name: Go vet
-        run: go vet ./...
+        run: ./build/Run-Gate.ps1 -Name go-vet -Command { go vet ./... }
 
       - name: Go test
-        run: go test -count=1 ./...
+        run: ./build/Run-Gate.ps1 -Name go-test -Command { go test -count=1 ./... }
 
       # ---- Gate 3: Rust ----
       - name: Rust format check
-        run: cargo fmt --check
+        run: ./build/Run-Gate.ps1 -Name rust-fmt -Command { cargo fmt --check }
 
       - name: Rust clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: ./build/Run-Gate.ps1 -Name rust-clippy -Command { cargo clippy --all-targets -- -D warnings }
 
       - name: Rust tests (locked)
-        run: cargo test --locked
+        run: ./build/Run-Gate.ps1 -Name rust-test -Command { cargo test --locked }
 
       - name: Loopback selftest (hosted SIMULATED — not USB4 hardware proof)
-        run: cargo run --locked -- --selftest-loopback
+        run: ./build/Run-Gate.ps1 -Name loopback-selftest -Command { cargo run --locked -- --selftest-loopback }
 
       # ---- Gate 6/7: Windows x64 builds ----
       - name: Build rusbt-engine.exe (release, locked)
-        run: cargo build --release --locked
+        run: ./build/Run-Gate.ps1 -Name build-engine -Command { cargo build --release --locked }
 
       - name: Compute engine SHA-256 for integrity pinning
         id: enginehash
@@ -115,36 +156,42 @@ jobs:
         env:
           ENGINE_SHA: ${{ steps.enginehash.outputs.hash }}
         run: |
-          go build -trimpath -ldflags "-s -w -X rusbt/app.Version=$env:GITHUB_REF_NAME -X rusbt/internal/engine.expectedEngineSHA=$env:ENGINE_SHA" -o bin/RUSBT.exe .
+          ./build/Run-Gate.ps1 -Name build-app -Command {
+            go build -trimpath -ldflags "-s -w -X rusbt/app.Version=$env:GITHUB_REF_NAME -X rusbt/internal/engine.expectedEngineSHA=$env:ENGINE_SHA" -o bin/RUSBT.exe .
+          }
 
       # ---- Gate 8: PE architecture verification ----
       - name: Verify PE machine type is AMD64 (0x8664)
-        run: ./build/verify-pe.ps1 -Path bin/RUSBT.exe, engine/target/release/rusbt-engine.exe
+        run: ./build/Run-Gate.ps1 -Name verify-pe -Command { ./build/verify-pe.ps1 -Path bin/RUSBT.exe, engine/target/release/rusbt-engine.exe }
 
       # ---- Gate 10: hosted smoke tests ----
       - name: Smoke test engine --version
-        run: |
-          $v = & engine/target/release/rusbt-engine.exe --version
-          Write-Host $v
-          if ($v -notmatch "rusbt-engine \d+\.\d+\.\d+") { exit 1 }
+        run: ./build/Run-Gate.ps1 -Name smoke-engine -Command {
+            $v = & engine/target/release/rusbt-engine.exe --version
+            Write-Host $v
+            if ($v -notmatch "rusbt-engine \d+\.\d+\.\d+") { exit 1 }
+          }
 
       - name: Smoke test RUSBT.exe --version
-        run: |
-          $p = Start-Process -FilePath bin/RUSBT.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow -RedirectStandardOutput rusbt-version.txt
-          Get-Content rusbt-version.txt
-          if ((Get-Content rusbt-version.txt -Raw) -notmatch "RUSBT \d+\.\d+\.\d+") { exit 1 }
-          if ($p.ExitCode -ne 0) { exit 1 }
+        run: ./build/Run-Gate.ps1 -Name smoke-app -Command {
+            $p = Start-Process -FilePath bin/RUSBT.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow -RedirectStandardOutput rusbt-version.txt
+            Get-Content rusbt-version.txt
+            if ((Get-Content rusbt-version.txt -Raw) -notmatch "RUSBT \d+\.\d+\.\d+") { exit 1 }
+            if ($p.ExitCode -ne 0) { exit 1 }
+          }
 
       # ---- Gate 9: portable ZIP assembly + integrity ----
       - name: Package portable ZIP
-        run: ./build/package.ps1 -EnginePath engine/target/release/rusbt-engine.exe -AppPath bin/RUSBT.exe -OutDir artifacts
+        run: ./build/Run-Gate.ps1 -Name package -Command { ./build/package.ps1 -EnginePath engine/target/release/rusbt-engine.exe -AppPath bin/RUSBT.exe -OutDir artifacts }
 
       - name: SBOM + license inventory (pinned tool versions)
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... || Write-Host "##vso[task.logissue type=warning]govulncheck findings above"
-          go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -json -output artifacts/sbom-go.cdx.json .
-          python build/sbom-cargo.py engine/Cargo.lock artifacts/sbom-cargo.json
-          node -e "const l=require('./frontend/package-lock.json');const fs=require('fs');const pkgs=Object.entries(l.packages||{}).filter(([k])=>k).map(([k,v])=>({name:k.replace('node_modules/',''),version:v.version}));fs.writeFileSync('artifacts/sbom-npm.json',JSON.stringify({components:pkgs},null,2))"
+          ./build/Run-Gate.ps1 -Name sbom -Command {
+            go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... || Write-Host "##vso[task.logissue type=warning]govulncheck findings above"
+            go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -json -output artifacts/sbom-go.cdx.json .
+            python build/sbom-cargo.py engine/Cargo.lock artifacts/sbom-cargo.json
+            node -e "const l=require('./frontend/package-lock.json');const fs=require('fs');const pkgs=Object.entries(l.packages||{}).filter(([k])=>k).map(([k,v])=>({name:k.replace('node_modules/',''),version:v.version}));fs.writeFileSync('artifacts/sbom-npm.json',JSON.stringify({components:pkgs},null,2))"
+          }
 
       - name: Collect build metadata
         run: |
@@ -158,14 +205,28 @@ jobs:
           } | ConvertTo-Json
           Set-Content -Path artifacts/build-meta.json -Value $meta
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: RUSBT-win-x64-${{ github.sha }}
           path: |
             artifacts/**
           if-no-files-found: error
           retention-days: 14
+
+      # ---- Finalizer: summary + redacted diagnostics on every outcome ----
+      - name: Write job summary (always)
+        if: always()
+        run: ./build/Write-Summary.ps1 -Phase build
+
+      - name: Upload CI diagnostics (always)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusbt-ci-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rusbt-ci-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
 
   release:
     name: Draft GitHub release (manual dispatch only)
@@ -178,7 +239,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: RUSBT-win-x64-${{ github.sha }}
           path: artifacts
@@ -194,3 +255,33 @@ jobs:
             artifacts/RUSBT-portable-win-x64.zip `
             artifacts/RUSBT-portable-win-x64.zip.sha256 `
             artifacts/sbom-go.cdx.json artifacts/sbom-cargo.json artifacts/sbom-npm.json artifacts/build-meta.json
+
+  report:
+    name: Gate report
+    needs: [build]
+    if: always()
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # Reports each upstream job as success/failure/cancelled/skipped and
+      # re-raises failure so the run stays red (update plan §4). Never
+      # converts a failed dependency into success.
+      - name: Report gate results
+        run: |
+          $res = "${{ needs.build.result }}"
+          $lines = @(
+            "## RUSBT gate report",
+            "",
+            "| job | result |",
+            "|---|---|",
+            "| build | $res |",
+            "| release | skipped (dispatch-only) |"
+          )
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($env:GITHUB_STEP_SUMMARY) { $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY }
+          if ($res -ne 'success') {
+            Write-Host "::error::build job did not succeed (result: $res)"
+            exit 1
+          }

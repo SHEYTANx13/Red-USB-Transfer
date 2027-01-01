@@ -113,3 +113,95 @@ Repository: `RUSBT/` (single root, no remote configured) · version
 - ZIP ↔ tree equivalence: archive contains exactly the source files listed
   above; build artifacts created later (e.g. `engine/target` during the
   verification run) are not part of the archive.
+
+
+---
+
+# Update 2027-01-01 (branch RUSBT-01012027)
+
+Implementation of the 2027-01-01 agent update plan. Baseline: `main` at
+`c833c064076bde2618f93b7fe4c40a2fc22a7b6ca016a0495d1e4034f81eee5e`
+("ALPHA"; SHA-256 object format confirmed locally with
+`git rev-parse --show-object-format`). No push, no PR, no release was
+made; all work is on the local branch for review.
+
+## GitHub Actions root cause and pins
+
+- The failed checkout runs (52943968783, 52943968896) are checkout
+  failures against this repository's 64-character SHA-256 commit ids, as
+  the plan concluded; the scanners never executed in those attempts.
+- Fix applied: actions/checkout v7.0.1 everywhere, with the exact pin
+  `3d3c42e5aac5ba805825da76410c181273ba90b1`.
+- Every action pin was independently verified against upstream tags with
+  `git ls-remote` during this update (annotated tags dereferenced):
+
+| Action | Version | Full SHA (verified) |
+| --- | --- | --- |
+| actions/checkout | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
+| actions/setup-go | v7.1.0 | `d8cbb8045d7f43706b9177cceb36c1f91a6644d5` |
+| actions/setup-node | v7.2.0 | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` |
+| actions/dependency-review-action | v5.0.1 | `bbc44d14a204704ccc493733616cd1e93a0321ec` |
+| actions/upload-artifact | v7.0.2 | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
+| actions/download-artifact | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` |
+| github/codeql-action (init/autobuild/analyze) | v4.39.7 | `536ab0cf61cdc964bbc218ac93b5274e7c297b2c` (tag object `faf3e3d1…` dereferences to this commit) |
+
+- Both workflows gained: pre-checkout safe-metadata diagnostics,
+  post-checkout git object-format diagnostics, `Run-Gate.ps1` log capture
+  that preserves exact exit codes, an always-run `$GITHUB_STEP_SUMMARY`
+  writer, a redacted `rusbt-ci-diagnostics-<run>-<attempt>` artifact, and
+  a gate-report job that re-raises failure (the run stays red; no gate is
+  converted to success). Permissions remain least-privilege; CodeQL keeps
+  `security-events: write` only in its job.
+
+## Gates — status after this update
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| Go format check | PASS (local) | `gofmt -l .` clean on go1.27.5 across the repo. The hosted failure of run 52944054113 was NOT reproducible locally; the new diagnostics will capture the hosted cause on the next CI run |
+| Rust unit suite | PASS | 51/51 `cargo test --locked` (incl. new scheduler, conflict-gate, session-registry, lifecycle tests) |
+| Rust lint gates | PASS | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` |
+| Loopback selftest | PASS (SIMULATED) | phases 1-4 as before PLUS scheduler end-to-end: sender job over a live session registry to a receiver EngineState with a prepared receive job, both reach `completed`, files byte-verified |
+| Window benchmark | PASS (SIMULATED) | windows 1/2/4/8 over loopback TLS (257→363 MiB/s); mechanism proof only, NOT USB4 numbers |
+| Rust release build | PASS | `cargo build --release --locked` on Linux dev host |
+| Go unit suites | PASS | `go test ./internal/...` (classify, engine, identity, state) |
+| Go windows-target build + vet | PASS (compile only) | `GOOS=windows go build ./...`, `GOOS=windows go vet ./internal/... ./app/` |
+| Frontend gates | PASS | `tsc --noEmit` (via build+lint), vitest 8/8, `vite build` |
+| Hosted CI (build + security workflows) | NOT RUN | pushing to any remote is not permitted from this session; workflows + diagnostics are ready for the maintainer to run on a working branch |
+| Hosted CodeQL / dependency-review / govulncheck / cargo-audit | NOT RUN | same; scanners never ran in the failed attempts (checkout), they are scheduled by security.yml |
+| Windows runtime behavior | NOT RUN | hosted smoke tests authored |
+| Two-PC physical USB4 matrix | BLOCKED | no hardware in this environment |
+| Physical performance gates (NTTTTCP, soak) | BLOCKED | methodology documented; no numbers published |
+
+## Additional confirmed application gaps — fixed
+
+- `create_transfer` no longer unconditionally errors: the scheduler
+  implements real send/receive job paths (loopback-verified). Pause/
+  resume/cancel/answer_conflict operate on real jobs with legal
+  transitions and honest errors for illegal ones.
+- `has_peer_session` is now a live-session registry check; the
+  `trusted && listening` fake state is gone (unit-tested).
+- The TLS accept path now registers authenticated sessions, serves the
+  receive pipeline, enforces handshake timeout/bounds and session reaping.
+- Go now actually delivers `set_identity` (the engine could never load an
+  identity before — `start_service` would always fail).
+- Engine start no longer blocks `ServiceStartup` for up to 15 s: phased
+  lifecycle with background start + Retry.
+- `ServiceShutdown` is idempotent, sends `shutdown`, waits for the ack
+  through the reader (no second competing Recv), closes the IPC
+  connection to unblock `Recv`, waits for the reader with a bound, then
+  reaps the child.
+- Queue events are coalesced (150 ms compact deltas, revision-guarded,
+  full snapshots on state changes) instead of a full-queue snapshot per
+  progress tick.
+- UI queue rows are memoized; actions surface pending/error state; ETA
+  comes only from measured EWMA throughput; conflicts render a decision
+  UI; Clear-completed touches terminal jobs only.
+
+## Honesty constraints honored (this update)
+
+- No physical USB4, Windows-runtime, or hosted-CI claim is made. All
+  loopback evidence is labeled SIMULATED.
+- The hosted "Go format check" failure is reported as unreproduced
+  locally rather than assumed fixed.
+- Nothing was pushed to any remote; the gate-report job design keeps
+  failed CI red even when diagnostics upload succeeds.

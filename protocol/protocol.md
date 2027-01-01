@@ -106,3 +106,48 @@ Version: **1** (`WIRE_VERSION`) · Status: implemented and exercised on loopback
 best-effort negotiation in v1). Breaking changes bump the version and the
 UI explains the mismatch; each engine also reports its version string for
 diagnostics.
+
+## Chunk window (v1 extension, backward compatible)
+
+The sender may keep a bounded number of chunks in flight per file. The
+receiver still writes strictly in order and checkpoints only contiguous,
+verified progress — windowing never trades away ordering or durability.
+
+- Sender declares its request in `ManifestBegin` (`"window": n`) and per
+  file in its `FileBegin` (`"window": n`), 1-8.
+- The receiver clamps and echoes the effective window in its `FileBegin`
+  reply (`"window": m`). A receiver that omits the field (older engine)
+  forces the sender to window 1 (stop-and-wait), so v1 peers interoperate.
+- Acks stay per-chunk and FIFO; the sender treats an out-of-order or
+  missing ack as a protocol violation and aborts the transfer.
+- In-flight memory is bounded: window × chunk size (hard caps 8 chunks,
+  64 MiB chunk). No adaptive growth is enabled; tuning requires hardware
+  benchmark evidence.
+
+## Session liveness and heartbeats
+
+An authenticated TLS connection becomes a live session only after the
+trust check against the current paired set. Sessions carry the remote
+address and a last-seen timestamp:
+
+- Either side may send `Heartbeat` (JSON `{"ok": true}`); a receiver
+  answers 1:1. Frames during transfers count as liveness.
+- A session with no frames for 90 s is dead (cable pulled, peer killed)
+  and is reaped; a reaper sweep runs every 10 s.
+- Session removal on TLS closure, idle timeout, key revocation, adapter
+  loss or engine shutdown; the engine never reports "connected" from
+  `trusted && listening` alone.
+
+## Conflict resolution frames
+
+With the receiver-side policy `ask`, a destination collision parks the
+job (`awaiting-conflict`):
+
+- The receiver emits a control-plane `job_conflict` event (file id +
+  destination path) to the UI and does not read further payload for that
+  file until answered.
+- The user's decision reaches the engine as an `answer_conflict` command
+  (`skip` | `rename` | `replace`) and unblocks the job. `replace` is the
+  only path that ever removes an existing destination file, and it exists
+  exclusively behind that explicit user action.
+- Cancellation while parked aborts the wait cleanly.
